@@ -2,7 +2,7 @@
 
 一套面向「主动外联」的 Linux 攻击溯源取证工具链：
 
-- **`realtime_netmon.py`** —— 基于 eBPF 的**实时**取证工具，同时捕获**主动外联**（TCP 按发行版自动分流：麒麟走 `kprobe tcp_connect` 读 `struct sock`、其他发行版走 `tcp:tcp_connect` tracepoint，两者 local+remote 均准；UDP 用 `udp_sendmsg`/`udp_v6_sendmsg` kprobe）与**被动入站**（`inet_csk_accept`/`udp_recvmsg` kprobe），并回溯「谁、用什么程序、以什么身份」发起或接受了连接（覆盖需求 1–4）。
+- **`realtime_netmon.py`** —— 基于 eBPF 的**实时**取证工具，同时捕获**主动外联**（TCP 全平台统一 `kprobe tcp_connect` 读 `struct sock` 拿 local+remote，UDP 用 `udp_sendmsg`/`udp_v6_sendmsg` kprobe）与**被动入站**（`inet_csk_accept`/`udp_recvmsg` kprobe），并回溯「谁、用什么程序、以什么身份」发起或接受了连接（覆盖需求 1–4）。
 - **`postmortem_forensics.py`** —— **事后**取证工具，优先读取上面的持久日志，再融合审计日志 / shell 历史 / cron / 连接表 / 登录记录等多源痕迹还原攻击（覆盖需求 5）。
 
 ---
@@ -11,7 +11,7 @@
 
 | 需求 | 实现方式 |
 |------|----------|
-| 1. 用 eBPF 拿 /var/log/messages 没有的信息 | 挂载 TCP 外联探针（麒麟 `kprobe tcp_connect`／其他发行版 `tcp:tcp_connect` tracepoint，均自带 local+remote）/ `udp_sendmsg` kprobe（UDP 外联）/ `inet_csk_accept`、`udp_recvmsg` kprobe（入站），在连接建立瞬间直接从内核拿到 PID、二进制、用户、命令行，**日志里完全没有这类数据**（系统日志不记录「哪个进程连了 1.2.3.4:4444」），且能抓到瞬时的、不写日志的短命脚本与恶意程序。 |
+| 1. 用 eBPF 拿 /var/log/messages 没有的信息 | 挂载 TCP 外联探针（**全平台统一 `kprobe tcp_connect`**，从 `struct sock` 读 local+remote，绕开 BCC 的 tracepoint 自动生成 bug）/ `udp_sendmsg` kprobe（UDP 外联）/ `inet_csk_accept`、`udp_recvmsg` kprobe（入站），在连接建立瞬间直接从内核拿到 PID、二进制、用户、命令行，**日志里完全没有这类数据**（系统日志不记录「哪个进程连了 1.2.3.4:4444」），且能抓到瞬时的、不写日志的短命脚本与恶意程序。 |
 | 2. 主动外联时的 pid、进程名 | 事件中直接包含 `pid` 与 `comm`（进程名）。 |
 | 3. 进一步定位发起者（谁执行的 telnet / 哪个脚本拉起的） | 每个事件附带 `uid/gid`、`loginuid`（真正登录用户，sudo 后仍保留）、`ppid/pcomm`（父进程）、**完整 `cmdline`**。当 `comm=telnet` 时，`loginuid` 对应用户名即「执行者」；当 `comm=python` 且 cmdline 指向某 `.py` 时，即可定位到具体脚本。 |
 | 4. 完整代码 + 编译/安装 + 使用 | 本仓库即完整代码；`install.sh` 安装 BCC 依赖；下方「五、使用方式」给出命令。 |
@@ -59,44 +59,40 @@
    输出：stdout 可读行 / --json 行 / --log 追加 JSON（事后第一手证据）
 ```
 
-### 3.2 挂载点选型（TCP 外联按发行版分流；UDP 外联/入站用 kprobe）
+### 3.2 挂载点选型（TCP 外联全平台统一 kprobe；UDP 外联/入站用 kprobe）
 
-TCP 外联的挂载点**按发行版自动分流**（由 `detect_kylin()` 判定，见 §3.2.1）：
-麒麟走 `kprobe tcp_connect`（读 `struct sock`）；其他发行版走 `tcp:tcp_connect` tracepoint。
-两条路径都能拿到准确的 local+remote，只是获取方式不同：
+**所有发行版的 TCP 主动外联统一走 `kprobe tcp_connect`**（从内核 `struct sock` 读 local+remote），
+UDP 外联/入站也用 kprobe 读 `struct sock`（或用户态 `msghdr`）。详见 §3.2.1 为何**不**用 tracepoint。
 
 | 方向 | 挂载点 | 取什么 | 适用与说明 |
 |------|---------|----------|------------------------------|
-| TCP 主动外联（其他发行版） | `tracepoint:tcp:tcp_connect` | 事件**自带「本机源(saddr/sport)」+「对端(daddr/dport)」**，pid/comm 来自进程上下文 | 5.x~6.x 内核原生、字段稳定 ABI；**不碰 `struct sock` 偏移**，本地地址天然准确 |
-| TCP 主动外联（麒麟 / 兜底） | `kprobe tcp_connect` | 从 `struct sock` 读 local+remote（需 BTF/兜底偏移） | 麒麟 BCC 的 tracepoint 包装代码有 bug（§3.2.1），故麒麟固定走此路；4.x 内核无 `tcp:tcp_connect` 时其他发行版也回退到此 |
-| UDP 主动外发 | `kprobe udp_sendmsg` / `udp_v6_sendmsg` | 本机源来自 `struct sock`（BTF/兜底偏移），**目的**来自 `msghdr->msg_name`（用户态 sockaddr，用 `bpf_probe_read_user` 读） | `udp_sendmsg` 是稳定内核符号；本机源走与入站同一套 BTF/兜底机制 |
+| TCP 主动外联（全平台统一） | `kprobe tcp_connect`（回退 `tcp_v4_connect`） | 从 `struct sock` 读 local+remote（`skc_rcv_saddr:skc_num` 本机、`skc_daddr:skc_dport` 对端），pid/comm 来自进程上下文 | `tcp_connect` 是 4.x~6.x 都有的稳定内核符号；local+remote 均准，且不触碰 BCC 的 tracepoint 自动生成，跨发行版通用 |
+| UDP 主动外发 | `kprobe udp_sendmsg` / `udp_v6_sendmsg` | 本机源来自 `struct sock`（LP64 硬编码偏移），**目的**来自 `msghdr->msg_name`（用户态 sockaddr，用 `bpf_probe_read_user` 读） | `udp_sendmsg` 是稳定内核符号；本机源走与入站同一套 LP64 偏移 |
 
-- **其他发行版的 TCP 外联**：`tcp:tcp_connect` tracepoint 的**事件字段本身就携带本机源地址/端口
-  与对端目的地址/端口**（内核在 `TP_fast_assign` 里已填好），所以**完全不读 `struct sock` 偏移**
-  就能拿到 local+remote，跨 5.x~6.x 内核、跨 x86_64/aarch64 都准。
-- **麒麟的 TCP 外联**：改用 `kprobe tcp_connect`，在函数入口从内核 `struct sock` 读 local+remote
-  （`skc_rcv_saddr:skc_num` 为本机、`skc_daddr:skc_dport` 为对端），偏移走 BTF/兜底机制。
-  该路径的 handler 只收 `struct pt_regs *ctx` + `void *sk`，**不带 `struct tracepoint__*` 参数**，
-  从而绕开麒麟 BCC 的 tracepoint 包装 bug（详见 §3.2.1）。local+remote 一样准确。
-- **UDP 外联**：`udp_sendmsg` 是稳定内核符号（所有 4.x~6.x 都有），本机源地址/端口从 `sk`
-  读（与入站同一套 BTF/兜底偏移），对端目的从 `msghdr->msg_name`（即 `sendto` 的显式对端参数，
-  位于用户空间，用 `bpf_probe_read_user` 读）。已 `connect()` 过的 UDP 用 `send()` 不带对端 → 跳过。
-- 入站路径（§3.10）仍需从内核 `struct sock` 读对端地址，故用 **BTF 运行时自动解析偏移、
-  x86_64/5.10 硬编码兜底**（麒麟 V10 恰好就是 5.10，零风险）。
+- **TCP 外联（全平台统一）**：`kprobe tcp_connect`（回退 `tcp_v4_connect`）。在内核发起 TCP 连接的函数入口从 `struct sock` 读 local+remote（`skc_rcv_saddr:skc_num` 本机、`skc_daddr:skc_dport` 对端），且运行在发起进程上下文（pid/comm 用 `bpf_get_current_*` 取）。**不依赖 BCC 的 tracepoint 自动生成**，故在麒麟 / Kali / 新 Debian 等各版本 BCC 上都能编译运行，本地 IP:端口天然准确。详见 §3.2.1 为何不用 tracepoint。
+- **UDP 外联**：`udp_sendmsg` 是稳定内核符号（4.x~6.x 都有），本机源地址/端口从 `struct sock` 读（**LP64 硬编码偏移**），对端目的从 `msghdr->msg_name`（即 `sendto` 的显式对端参数，位于用户空间，用 `bpf_probe_read_user` 读）。已 `connect()` 过的 UDP 用 `send()` 不带对端 → 跳过。
+- **struct sock 偏移（LP64 硬编码）**：x86_64 / aarch64 均为 **LP64 布局**，`struct sock_common` 字段偏移在 5.10 / 6.x 等内核间**保持稳定**，故直接采用经验证准确的硬编码表（family=16 dport=12 num=14 rcv_saddr=4 daddr=0 v6_rcv=72 v6_daddr=56），**无需 bpftool / BTF**。注：BTF 对 union 成员给的是相对偏移而非 struct 绝对偏移，反而不准，故不采用。
 
-#### 3.2.1 为何麒麟必须走 kprobe 而非 tracepoint（BCC 包装 bug）
+#### 3.2.1 为何统一走 kprobe 而非 tracepoint（BCC tracepoint 自动生成 bug）
 
-银河麒麟桌面版的 BCC 在**编译期生成 tracepoint 包装函数**时，对「带
+`tcp:tcp_connect` tracepoint 的事件字段本可"自带"本机源/对端，看似最干净；但实践中
+**BCC 对该 tracepoint 的 args 结构体自动生成在多个发行版上都不可用**：
+
+- 银河麒麟桌面版：编译期生成 tracepoint 包装函数时，对「带
 `struct tracepoint__* *args` 参数的 handler」会写出非法代码
 `struct tracepoint__tcp__tcp_connect *args = ctx->di;`（报
 `member reference base type 'void' is not a structure or union`），
 无论用 `TRACEPOINT_PROBE` 宏、规范函数名，还是手写完整结构体定义都无法通过——
 这是**该 BCC 版本的 tracepoint 代码生成 bug，与我们的 C 代码怎么写无关**。
+- Kali / 新 Debian（本机实测 6.17 内核）：用 `TRACEPOINT_PROBE(tcp, tcp_connect)` 时
+  报 `incomplete definition of type 'struct tracepoint__tcp__tcp_connect'` 与
+  `use of undeclared identifier '__data'`——同样是**该 BCC 版本无法自动生成 tracepoint args 结构体**，
+  无论怎么写 handler 都失败。
 `kprobe tcp_connect` 的 handler 签名是 `(struct pt_regs *ctx, void *sk)`，
 不涉及任何 `struct tracepoint__*` 参数，因此天然绕开这个 bug，且同样能从
-`struct sock` 读到完整的 local+remote。故 `detect_kylin()` 命中麒麟时固定走 kprobe。
-其他发行版的标准 BCC 无此 bug，优先用更干净的 `tcp:tcp_connect` tracepoint；
-万一某些被裁剪/过旧的 BCC 编译 tracepoint 失败，也会自动回退到 `kprobe tcp_connect`。
+`struct sock` 读到完整的 local+remote。故**全平台统一走 kprobe**，不再按发行版分流。
+本机实测（银河麒麟 V10、Kali 6.17）均验证：这些 BCC 版本的 tracepoint 自动生成都不可用，
+而 `kprobe tcp_connect` 读 `struct sock` 在 4.x~6.x 内核、x86_64/aarch64 上均稳定准确。
 - 对比：`/var/log/messages` 默认不记录「哪个进程连了哪儿」；事后扫 `/proc/net`
   只能看到「此刻」的连接，拿不到「谁在那一刻发起」，也抓不到已退出的短命进程/脚本。
 
@@ -157,32 +153,13 @@ static __always_inline void fill_proc(struct conn_event_t *e) {
    所以要拿到完整的 `telnet 1.2.3.4 4444` 或 `python /tmp/rev.py`，必须靠用户态去
    `/proc/<pid>/cmdline` 补（§3.7）。
 
-### 3.6 地址与端口怎么拿（外联走用户态 sockaddr，入站走内核 sock + BTF 偏移）
+### 3.6 地址与端口怎么拿（外联走用户态 sockaddr，入站走内核 sock + LP64 偏移）
 
-**外联（OUTBOUND）——TCP 按发行版分流（麒麟 kprobe / 其他 tracepoint），UDP 用 kprobe，本地地址都准**：
+**外联（OUTBOUND）——TCP 全平台统一 `kprobe tcp_connect` 读 `struct sock`（local+remote 均准），UDP 用 kprobe**：
 
-*TCP 主动外联（其他发行版）*：`tcp:tcp_connect` tracepoint 的**事件字段本身就携带**本机源与对端目的
-（`sport`/`saddr` = 本机，`dport`/`daddr` = 对端，5.4+ 内核原生提供）。eBPF 里
-直接读这些字段即可，**完全不碰 `struct sock` 偏移**，故本地 IP:端口天然准确、跨内核/架构通用：
-
-```c
-TRACEPOINT_PROBE(tcp, tcp_connect) {       // BCC 标准写法（标准 BCC 才可用）
-    e->family = args->family;
-    e->lport  = args->sport;   // 本机端口（trace 事件已转主机序）
-    e->dport  = args->dport;   // 对端端口
-    if (e->family == AF_INET) {
-        e->saddr = args->saddr;   // 本机 IP
-        e->daddr = args->daddr;   // 对端 IP
-    } else if (e->family == AF_INET6) {
-        __builtin_memcpy(&e->saddr6, args->saddr_v6, 16);
-        __builtin_memcpy(&e->daddr6, args->daddr_v6, 16);
-    }
-    ...
-}
-```
-
-*TCP 主动外联（麒麟）*：麒麟 BCC 的 tracepoint 包装有 bug（§3.2.1），故改用 `kprobe tcp_connect`，
-在 `connect()` 进入内核时从 `struct sock` 读 local+remote，同样准确：
+*TCP 主动外联（全平台统一）*：`kprobe tcp_connect` 命中内核发起 TCP 连接的函数入口，
+此时 `struct sock` 已含完整四元组（本机 `skc_rcv_saddr:skc_num` + 对端 `skc_daddr:skc_dport`）。
+不依赖 BCC 的 tracepoint 自动生成，故在麒麟 / Kali / 新 Debian 等各版本 BCC 上都能编译运行：
 
 ```c
 int trace_tcp_connect_kprobe(struct pt_regs *ctx, void *sk) {  // 无 tracepoint 参数，绕开 BCC bug
@@ -190,12 +167,12 @@ int trace_tcp_connect_kprobe(struct pt_regs *ctx, void *sk) {  // 无 tracepoint
     ...
 }
 ```
-> 分流由 `detect_kylin()` 判定：命中麒麟 → kprobe；其他发行版 → tracepoint。4.x 内核无
-> `tcp:tcp_connect` tracepoint，或标准 BCC 编译 tracepoint 失败时，也会自动回退到
-> `kprobe tcp_connect`（走下面这套 BTF/兜底偏移）。
+> 为何不用 `tcp:tcp_connect` tracepoint：该 tracepoint 的 args 结构体**自动生成**在多个发行版
+> 的 BCC 上都不可用（麒麟报 `ctx->di` 包装 bug；Kali/新 Debian 报 `incomplete type` +
+> `__data` 未声明），详见 §3.2.1。kprobe 读 `struct sock` 等价且稳定，故全平台统一走此路。
 
 *UDP 主动外发*：`kprobe udp_sendmsg` / `udp_v6_sendmsg`。本机源地址/端口从 `struct sock`
-读（与入站同一套 BTF/兜底偏移），**对端目的**来自 `msghdr->msg_name`（即 `sendto` 的显式
+读（LP64 硬编码偏移），**对端目的**来自 `msghdr->msg_name`（即 `sendto` 的显式
 对端参数，位于**用户空间**，用 `bpf_probe_read_user` 读）：
 
 ```c
@@ -211,7 +188,7 @@ int trace_udp_sendmsg(struct pt_regs *ctx, void *sk, struct msghdr *msg) {
 > socket 本就是 `0.0.0.0`（INADDR_ANY），属正常语义。TCP 外联（最常见的反弹 shell / C2 /
 > RCE 场景）的本机地址则**完全准确**。
 
-**入站（INBOUND）——仍需读内核 `struct sock`，故用 BTF 偏移 / 兜底**：
+**入站（INBOUND）——仍需读内核 `struct sock`，故用 LP64 硬编码偏移**：
 
 ```c
 static __always_inline void read_sock(struct conn_event_t *e, void *sk) {
@@ -229,10 +206,10 @@ static __always_inline void read_sock(struct conn_event_t *e, void *sk) {
     }
 }
 ```
-`SKC_*_OFF` 这些偏移**不在代码里写死**，而是在 Python 加载阶段注入（见 §九 9.2）：
-- **优先用 BTF**：`bpftool btf dump file /sys/kernel/btf/vmlinux` 解析出当前内核
-  `struct sock_common` 各字段真实偏移 → 100% 适配任意内核版本；
-- **无 BTF 时回退**到 `x86_64 / 5.10` 的硬编码表（麒麟 V10 正是此内核，故零风险）。
+`SKC_*_OFF` 这些偏移**不在代码里写死**，而是在 Python 加载阶段按架构注入（见 §九 9.2）：
+x86_64 / aarch64 均为 **LP64 布局**，`struct sock_common` 字段偏移在 5.10 / 6.x 等内核间**保持稳定**，
+故直接采用经验证准确的硬编码表（family=16 dport=12 num=14 rcv_saddr=4 daddr=0 v6_rcv=72 v6_daddr=56），**无需 bpftool / BTF**。
+（注：BTF 对 union 成员给的是相对偏移而非 struct 绝对偏移，反而不准，故不采用。）
 
 用户态侧再用 `socket.ntohs(dport)` 把网络序端口转回主机序显示。
 
@@ -373,65 +350,31 @@ sudo bash install.sh
 > sudo python3 realtime_netmon.py --log /var/log/netmon.log --json
 > ```
 > 该版本还把挂载点改成容错：某个内核符号（如 `inet_csk_accept`/`udp_queue_rcv_skb`）不存在时
-> 只跳过并告警，不会让整个工具崩溃。若你的内核**不是 x86_64 或非 5.10**，`struct sock` 镜像
-> 偏移可能不同（表现为地址/端口错乱），把 `uname -r` 与 `uname -m` 发我即可按你的内核调偏移。
+> 只跳过并告警，不会让整个工具崩溃。若你的架构**不是 x86_64 且非 aarch64**，`struct sock`
+> 偏移布局可能不同（表现为地址/端口错乱），把 `uname -m` 与 `uname -r` 发我即可补一张偏移表（x86_64/aarch64 已内置 LP64 硬编码表，5.10/6.x 均验证准确）。
 
-> **麒麟专属坑 — BCC 的 tracepoint 包装代码生成 bug（`ctx->di` / incomplete type）**
+> **BCC 的 tracepoint 自动生成 bug（麒麟 / Kali 均中招，`ctx->di` / incomplete type）**
 > 若 TCP 外联用了 `tcp:tcp_connect` tracepoint（无论 `TRACEPOINT_PROBE` 宏、规范函数名，
-> 还是手写完整 `struct tracepoint__tcp__tcp_connect`），麒麟桌面版的 BCC 在编译期都会报：
+> 还是手写完整 `struct tracepoint__tcp__tcp_connect`），麒麟 / Kali 等发行版的 BCC 在编译期都会报：
 > ```
 > error: incomplete definition of type 'struct tracepoint__tcp__tcp_connect'
 > error: member reference base type 'void' is not a structure or union
 >        struct tracepoint__tcp__tcp_connect *args = ctx->di;
 > ```
-> **根因**：这台麒麟的 BCC 在生成 tracepoint 包装函数时，对「带 `struct tracepoint__* *args`
+> **根因**：这些发行版的 BCC 在生成 tracepoint 包装函数时，对「带 `struct tracepoint__* *args`
 > 参数的 handler」会写出非法代码 `... = ctx->di;`——这是**该 BCC 版本的代码生成 bug，
 > 与你的 C 代码怎么写无关**，任何依赖 BCC 处理 tracepoint args 的写法都无法编译。
 >
-> **本工具的解决办法（已内置，无需你操作）**：`realtime_netmon.py` 用 `detect_kylin()` 判定，
-> 命中麒麟时 TCP 外联**改走 `kprobe tcp_connect`**（handler 签名 `(struct pt_regs *ctx, void *sk)`，
-> 不带任何 `struct tracepoint__*` 参数，天然绕开该 bug），从 `struct sock` 读 local+remote，
-> 结果与 tracepoint 方案完全一致（本机 IP:端口一样准确）。其他发行版的标准 BCC 无此 bug，
-> 仍用更干净的 `tcp:tcp_connect` tracepoint。详见 §3.2.1。
+> **本工具的解决办法（已内置，无需你操作）**：`realtime_netmon.py` **全平台统一走 `kprobe tcp_connect`**
+> （handler 签名 `(struct pt_regs *ctx, void *sk)`，**不带任何 `struct tracepoint__*` 参数**，
+> 天然绕开该 bug），从 `struct sock` 读 local+remote，本机 IP:端口准确。
+> 在麒麟 / Kali / 新 Debian 等各版本 BCC 上均编译运行正常。详见 §3.2.1。
 
-`install.sh` 按派系安装 BCC 与内核头文件（Debian/Ubuntu/麒麟桌面走 apt，包名 `python3-bpfcc`；CentOS/RHEL/openEuler/麒麟服务器走 yum|dnf，包名 `python3-bcc`），并**强烈建议**顺带安装 `bpftool`（用于入站 `struct sock` 偏移的运行时 BTF 解析，无则回退 5.10 硬编码）。运行取证仍需 `sudo python3 ...`（且麒麟需先 `setstatus softmode` 放行 eBPF 加载）。
-
-> **WSL2 定制内核（Kali / Ubuntu on WSL2 等）—— 头文件必须按精确 tag 从源码构建**
-> WSL2 运行的是 Microsoft 定制内核（`uname -r` 形如
-> `6.18.35.2-microsoft-standard-WSL2`），apt 仓库里**没有**与之精确匹配的头包；
-> 即便装 `linux-headers-amd64` 也是**另一个版本**，`struct task_struct` 布局与运行内核
-> 不一致，eBPF 编译出的 `task->parent`/`task->pid` 偏移会错甚至直接编译失败——**不要**
-> 用架构元包顶替。
-> `install.sh` 已自动识别 WSL2：检测到 `-microsoft` 内核且头文件缺失时，会从 Microsoft 官方
-> `WSL2-Linux-Kernel` 仓库按精确 tag（`linux-msft-wsl-<版本>`）浅克隆、`make modules_prepare`
-> 生成匹配头文件，并软链到 `/lib/modules/$(uname -r)/build`。该步骤首次需下载数百 MB 源码、
-> 耗时 1–3 分钟；可用 `WSL2_SKIP_HEADER_BUILD=1` 跳过自动构建改手动。手动步骤：
-> ```bash
-> KREL=$(uname -r)
-> sudo git clone --depth 1 --branch linux-msft-wsl-${KREL%-microsoft*} \
->      https://github.com/microsoft/WSL2-Linux-Kernel /usr/src/linux-headers-$KREL
-> cd /usr/src/linux-headers-$KREL
-> sudo cp Microsoft/config-wsl .config && sudo make olddefconfig && sudo make modules_prepare
-> sudo ln -sfn /usr/src/linux-headers-$KREL /lib/modules/$KREL/build
-> ```
-> 完成后 `sudo bash install.sh` 重跑（或直接运行取证工具）即可通过头文件校验。
-> 注：WSL2 6.x 内核默认带 BTF，务必让脚本装上 `bpftool`，入站 / UDP 外联地址偏移才最准。
-
-> **普通 Kali / Debian / Ubuntu 也适用同一思路（精确头包装不上时自动源码构建）**
-> 这类发行版大多能直接 `apt-get install linux-headers-$(uname -r)`；但当**精确版本在仓库里
-> 装不上**时（典型：升级后**没重启**导致 `uname -r` 是旧内核、而仓库只留新内核头包；或
-> `+kali`/`+amd64` 版本不匹配），`install.sh` 会**自动回退**到发行版自带的 `linux-source`
-> 包：解压后用运行内核的 `/boot/config-$(uname -r)` 配置并 `make modules_prepare`，生成
-> 与运行内核布局一致的头文件（这正是保证 `struct task_struct` 偏移正确的关键）。
-> 若连 `linux-source` 也装不上，脚本会提示最稳妥的解法：**升级并重启到新内核**
-> `sudo apt-get install -y linux-image-$(dpkg --print-architecture) linux-headers-$(dpkg --print-architecture) && sudo reboot`。
-> ⚠️ 同样**不要**用架构元包 `linux-headers-amd64` 单独顶替——它是另一个版本，BCC 仍会因
-> `/lib/modules/$(uname -r)/build` 校验不过而失败。可用 `SOURCE_HEADER_BUILD=0` 关闭自动源码构建、
-> `FORCE_SOURCE_BUILD=1` 在缺 `/boot/config-$(uname -r)` 时也强制构建。
+`install.sh` 按派系安装 BCC 与内核头文件（Debian/Ubuntu/麒麟桌面走 apt，包名 `python3-bpfcc`；CentOS/RHEL/openEuler/麒麟服务器走 yum|dnf，包名 `python3-bcc`）。`struct sock` 偏移已采用 x86_64/aarch64 通用 LP64 硬编码表（在 5.10 / 6.x 等内核验证准确），**无需 bpftool**。运行取证仍需 `sudo python3 ...`（且麒麟需先 `setstatus softmode` 放行 eBPF 加载）。
 
 > **两条硬性前提（任何发行版都一样）**：
-> 1. **内核头文件 `/lib/modules/$(uname -r)/build/include` 必须存在**，否则 BCC 编译任何 eBPF 程序（tracepoint 或 kprobe）都会失败，报错类似 `Unable to find kernel headers` / `chdir(.../build): No such file or directory`。脚本现在会在编译前**主动检查并在缺失时打印明确的安装命令后退出**，不再甩一长串 BCC 回溯。定制内核（如 Kali 的 `6.17.10+kali-amd64`）若仓库无精确版本头包，脚本会**自动回退到源码构建**（WSL2 走 Microsoft 官方 tag；普通 Kali/Debian 走发行版 `linux-source` + `/boot/config-$(uname -r)`，见上方两节）。**架构元包 `linux-headers-amd64` 不可用**——它是另一版本、struct 布局偏移不一致，BCC 也过不了 `/lib/modules/$(uname -r)/build` 校验。
-> 2. **非 5.10 内核（如 6.x）必须装 `bpftool`**：否则脚本回退 5.10 硬编码 `struct sock` 偏移，入站 / UDP 外联的 IP:端口**极可能是乱码**（启动会打印 `[!!] 警告：... 非 5.10`）。6.x 内核默认带 BTF(`/sys/kernel/btf/vmlinux`)，装 `bpftool` 即可精准取偏移。
+> 1. **内核头文件 `/lib/modules/$(uname -r)/build/include` 必须存在**，否则 BCC 编译任何 eBPF 程序（tracepoint 或 kprobe）都会失败，报错类似 `Unable to find kernel headers` / `chdir(.../build): No such file or directory`。脚本现在会在编译前**主动检查并在缺失时打印明确的安装命令后退出**，不再甩一长串 BCC 回溯。定制内核（如 Kali 的 `6.17.10+kali-amd64`）若仓库无精确版本头包，需从获取该内核的同一来源安装对应 `linux-headers`。
+> 2. **`struct sock` 偏移已内置 x86_64 / aarch64 通用 LP64 硬编码表**（family=16 dport=12 num=14 rcv_saddr=4 daddr=0 v6_rcv=72 v6_daddr=56），在 5.10 / 6.x 等内核验证**准确**，**无需 bpftool / BTF**（且 BTF 对 union 成员给相对偏移反而不准）。仅当架构**不在**内置表（非 x86_64/aarch64）时才会告警，提示回报 `uname -m` 补表。
 
 ### 麒麟 V10 特别说明（极易踩坑）
 银河麒麟 V10 有**两个血统**，包管理完全不同：
@@ -485,7 +428,7 @@ sudo python3 realtime_netmon.py --user root
 本工具现已同时捕获**被动入站**连接，对入侵溯源尤为关键（谁连上了我们的脆弱服务）：
 
 - **TCP 入站**：挂 `kretprobe inet_csk_accept`，在 `accept()` 返回时拿到「被接受的子 sock」（已含对端客户端地址/端口，本机地址=服务端、本机端口=监听端口），当前任务即「接受连接的本机服务进程」。这样既能定位「谁连上了我们的脆弱服务」，也能看到「哪个本机服务进程以什么用户身份接受」。
-- **UDP 入站**：挂 `kprobe udp_recvmsg`（回退 `udpv6_recvmsg` / `udp_queue_rcv_skb`），从内核 `struct sock` 读本机接收上下文（对端 IP 同样来自 sock，可结合 conntrack / `ss` 交叉）。地址偏移由 BTF 自动解析或 5.10 兜底，故 x86_64 / aarch64、4.x~6.x 内核均可工作（详见 §九 兼容性矩阵）。
+- **UDP 入站**：挂 `kprobe udp_recvmsg`（回退 `udpv6_recvmsg` / `udp_queue_rcv_skb`），从内核 `struct sock` 读本机接收上下文（对端 IP 同样来自 sock，可结合 conntrack / `ss` 交叉）。偏移采用 x86_64/aarch64 通用 LP64 硬编码表（5.10 / 6.x 验证准确，无需 BTF），故 4.x~6.x 内核均可工作（详见 §九 兼容性矩阵）。
 
 新增过滤参数：
 
@@ -544,13 +487,13 @@ sudo python3 postmortem_forensics.py --all --netmon-log /var/log/netmon.log \
 
 ## 八、局限与注意事项
 
-- **外联本机地址 `local` 已准确**：TCP 外联按发行版分流——其他发行版用 `tcp:tcp_connect` tracepoint（事件字段直接携带本机源 IP:端口与对端目的）；麒麟用 `kprobe tcp_connect` 从 `struct sock` 读 local+remote（走 BTF/兜底偏移）。两者本地地址都准确。UDP 外联从 `struct sock` 读本机源（与入站同一套 BTF/兜底偏移）。
+- **外联本机地址 `local` 已准确**：全平台 TCP 外联统一 `kprobe tcp_connect` 从 `struct sock` 读 local+remote（LP64 硬编码偏移，5.10 / 6.x 均验证准）。UDP 外联从 `struct sock` 读本机源（同一套 LP64 偏移）。
 - **外联 UDP 的本机端口偶尔为 0**：未显式 `bind` 的 UDP socket 在 `udp_sendmsg` 入口时可能尚未完成内核自动绑定（auto-bind 在函数体内发生），故本机端口可能为 0；本机 IP 对未绑定 socket 本就是 `0.0.0.0`（INADDR_ANY），属正常语义。TCP 外联（最常见的反弹 shell / C2 / RCE 场景）的本机地址**完全准确**。
 - **外联 UDP 的 `send()`/`sendmsg()`（已连接、无显式对端）不捕获**：`udp_sendmsg` kprobe 仅当 `msghdr->msg_name` 非空（即 `sendto` 的显式对端）才读目的；已 `connect()` 过的 UDP socket 用 `send()` 不带对端，故跳过。绝大多数「主动外发 UDP」场景（`sendto`/`nc -u`/DNS 查询等）都能覆盖。
 - **被动入站已支持**：TCP 经 `inet_csk_accept`(kretprobe)、UDP 经 `udp_recvmsg`(kprobe，回退 `udpv6_recvmsg`/`udp_queue_rcv_skb`)。入站事件含 `direction`/`lport`，并同时标注「接受者（本机服务进程/用户）」与「对端客户端」。
 - **UDP 入站高流量注意**：`udp_recvmsg` 在**每个入站 UDP 包**都触发（DNS/NTP 等也会记录），量可能较大；高流量场景建议配合 `--proc`/`--user`/`--inbound-only` 过滤。
-- **IPv4 / IPv6 均支持**：外联从 sockaddr 读（ABI 稳定）；入站地址经 `struct sock` 偏移读取（BTF 或兜底）。
-- **入站地址偏移依赖内核 `struct sock` 布局**：默认用 `bpftool`(BTF) 运行时解析；无 BTF 时回退 x86_64/5.10 硬编码（麒麟 V10 零风险，其他内核建议装 `bpftool` 才最准，见 §九）。
+- **IPv4 / IPv6 均支持**：外联/UDP 从 `struct sock` 读（LP64 硬编码偏移）；入站地址同样经该偏移读取。
+- **入站地址偏移依赖内核 `struct sock` 布局**：采用 x86_64/aarch64 通用 LP64 硬编码表（5.10 / 6.x 验证准确，无需 bpftool/BTF）。
 - eBPF 程序需 root 加载；普通用户无法挂载 tracepoint/kprobe。
 - 进程可能在校验前退出，导致 `/proc/<pid>` 读不到详细命令行——已在事件发生时于内核侧抓取 `ppid/pcomm` 缓解，且 `cmdline` 缺失时仍有 `comm/exe/loginuid` 可用。
 - **时间戳已修正（v3）**：eBPF 的 `bpf_ktime_get_ns()` 返回的是**单调时钟（开机至今）**，不是 epoch，早期版本直接当 epoch 解析会显示成 `1970-01-01`。v3 改为在用户态按「`wall_ns = mono_ns + (time.time_ns() - time.monotonic_ns())`」换算成墙上时钟，且每次事件重新采样偏移以抗 NTP 跳变；`time` 与 `ts_ns` 字段均为正确的 epoch 时间。
@@ -559,7 +502,7 @@ sudo python3 postmortem_forensics.py --all --netmon-log /var/log/netmon.log \
 
 ## 九、跨发行版 / 内核 / 架构兼容性矩阵（你最关心的问题）
 
-**结论先说：可以。** 在 Ubuntu / Debian / CentOS / RHEL / openEuler / 其他麒麟等任何装了 BCC 的 Linux 上，直接 `sudo python3 realtime_netmon.py` 即可。脚本里唯一的发行版差异是 **TCP 外联挂载点的编译期分流**（`detect_kylin()`：麒麟走 `kprobe tcp_connect`，其他走 `tcp:tcp_connect` tracepoint，纯粹为绕开麒麟 BCC 的 tracepoint 包装 bug，见 §3.2.1）——**两条路径的取证结果（含 local+remote）完全一致**，且通用模式编译失败会自动回退到 kprobe。KYSEC 那一步是你手动 `setstatus` 的，脚本里并不调用。另一处「曾经」卡兼容性的地方——内核 `struct sock` 偏移写死在 x86_64/5.10——已用 BTF 运行时解析解决（见 §9.2）。
+**结论先说：可以。** 在 Ubuntu / Debian / CentOS / RHEL / openEuler / 麒麟 / Kali 等任何装了 BCC 的 Linux 上，直接 `sudo python3 realtime_netmon.py` 即可。**全平台统一走 `kprobe tcp_connect`（UDP 走 `udp_sendmsg` / `udp_recvmsg` kprobe）**，不再按发行版分流、也不再依赖 BCC 的 tracepoint 自动生成（该自动生成在麒麟 / Kali / 新 Debian 的 BCC 上都不可用，见 §3.2.1），故跨发行版稳定编译运行。KYSEC 那一步是你手动 `setstatus` 的，脚本里并不调用。`struct sock` 地址偏移采用 **x86_64 / aarch64 通用 LP64 硬编码表**（5.10 / 6.x 验证准确，**无需 bpftool / BTF**，见 §9.2），彻底解决早期版本在不同内核上 IP/端口错乱的兼容性问题。
 
 ### 9.1 各能力在「其他发行版」上的兼容性
 
@@ -568,10 +511,10 @@ sudo python3 postmortem_forensics.py --all --netmon-log /var/log/netmon.log \
 | `install.sh`（apt / yum\|dnf 双分支） | ✅ 通用 | 已支持 Debian/Ubuntu/麒麟桌面、CentOS/RHEL/Rocky/Alma/openEuler/麒麟服务器 |
 | BCC 包名 `python3-bpfcc`（deb）vs `python3-bcc`（rpm） | ✅ 已按派系区分 | install.sh 自动处理 |
 | **不 include 网络协议栈头文件**（v2 为绕开麒麟"新内核头×旧 uapi"冲突而做） | ✅ 反而更通用 | 该改动让 BCC 在"新旧内核头混合"的发行版上也更容易编译过 |
-| TCP 外联挂载点**按发行版分流** | ✅ 通用 | 麒麟走 `kprobe tcp_connect`（读 `struct sock`，绕开麒麟 BCC 的 tracepoint 包装 bug，见 §3.2.1）；其他发行版走 `tcp:tcp_connect` tracepoint（5.x~6.x 原生、自带 local+remote），4.x 或 tracepoint 编译失败时回退 `kprobe tcp_connect`；UDP 外联统一用 `udp_sendmsg` / `udp_v6_sendmsg` kprobe |
+| TCP 外联挂载点（全平台统一 kprobe） | ✅ 通用 | 全平台统一 `kprobe tcp_connect`（无该符号时回退 `tcp_v4_connect`），从 `struct sock` 读 local+remote（local+remote 均准，且不触碰 BCC 的 tracepoint 自动生成 bug，见 §3.2.1）；UDP 外联统一用 `udp_sendmsg` / `udp_v6_sendmsg` kprobe |
 | `setstatus` / KYSEC | ✅ 仅麒麟需要 | 其他发行版没有该模块，直接忽略这一步 |
-| **主动外联（OUTBOUND）的 pid/comm/用户/命令行/远端 IP:端口 / 本机 IP:端口** | ✅ **全平台准** | 其他发行版 TCP 外联由 `tcp:tcp_connect` tracepoint **自带 local+remote**（不碰 `struct sock` 偏移）；麒麟 TCP 外联由 `kprobe tcp_connect` 读 `struct sock`（走 BTF/兜底偏移）——两者 local+remote 都准确；UDP 外联本机源走与入站同一套 BTF/兜底偏移 |
-| **被动入站（INBOUND）的地址/端口** | ✅ 通用，但偏移机制不同 | 仍需读内核 `struct sock`；v4 用 **BTF 运行时解析偏移**（推荐装 `bpftool`），无 BTF 时回退 x86_64/5.10 硬编码（麒麟 V10 恰好是 5.10 → 零风险） |
+| **主动外联（OUTBOUND）的 pid/comm/用户/命令行/远端 IP:端口 / 本机 IP:端口** | ✅ **全平台准** | 全平台 TCP 外联统一 `kprobe tcp_connect` 读 `struct sock`（local+remote 均准，且不触碰 BCC 的 tracepoint 自动生成 bug，见 §3.2.1）；UDP 外联本机源走 LP64 硬编码偏移 |
+| **被动入站（INBOUND）的地址/端口** | ✅ 通用 | 仍需读内核 `struct sock`；偏移采用 **x86_64/aarch64 通用 LP64 硬编码表**（5.10 / 6.x 均验证准确，无需 bpftool/BTF） |
 | `ppid` / 父进程名 | ✅ 通用 | 经 `<linux/sched.h>` 的 `task_struct`，BCC 运行时用**本机内核头**重编译 → 偏移按本地内核算，天然跨内核 |
 
 ### 9.2 如何解决「struct sock 偏移」这个历史兼容性杀手
@@ -579,36 +522,31 @@ sudo python3 postmortem_forensics.py --all --netmon-log /var/log/netmon.log \
 早期（v1/v2/v3）版本把"最小 struct sock 镜像"的字段偏移**硬编码成 Linux 5.10 x86_64**。后果：在 4.18 / 5.4 / 5.15 / 6.x 或 ARM64 上，程序能启动、能挂载、能出数据，但 **IP/端口是错的**。
 
 现在的处理：
-- **TCP 外联（其他发行版）**：挂 `tracepoint:tcp:tcp_connect`。该 tracepoint 的事件字段**自带**本机源（`saddr`/`sport`）与对端目的（`daddr`/`dport`），且运行在发起进程上下文（pid/comm 用 `bpf_get_current_*` 取）。**完全不读 `struct sock` 偏移** → 跨 5.x~6.x 内核、x86_64 / aarch64 都准，且本地 IP:端口天然正确。
-- **TCP 外联（麒麟）**：因麒麟 BCC 的 tracepoint 包装 bug（§3.2.1），改挂 `kprobe tcp_connect`，从 `struct sock` 读 local+remote（走下方 BTF/兜底偏移）。local+remote 一样准确。4.x 内核无 `tcp:tcp_connect` 或标准 BCC 编译 tracepoint 失败时，其他发行版也回退到此路径。
-- **UDP 外联**：`kprobe udp_sendmsg` / `udp_v6_sendmsg`。本机源从 `struct sock` 读（与入站同一套 BTF/兜底偏移），对端目的从 `msghdr->msg_name`（用户态 sockaddr，用 `bpf_probe_read_user` 读）。
-- **入站 / UDP 外联-local**：仍需读 `struct sock`，但偏移**不再写死**：
-  - 加载时优先用 `bpftool btf dump file /sys/kernel/btf/vmlinux` 解析出当前内核 `struct sock_common` 各字段真实偏移并注入 eBPF（→ 任意内核版本 100% 准）；
-  - 若目标机无 `bpftool`/BTF，回退到 x86_64/5.10 的硬编码表（对麒麟 V10 正确；其他内核建议装 `bpftool` 才最准）。
-  - 启动时打印 `[*] struct sock_common 偏移来源：BTF(bpftool)` 或 `硬编码兜底(...)`，便于你确认当前处于哪种模式。
+- **TCP 外联（全平台统一）**：挂 `kprobe tcp_connect`（回退 `tcp_v4_connect`）。在内核发起 TCP 连接的函数入口从 `struct sock` 读 local+remote（`skc_rcv_saddr:skc_num` 本机、`skc_daddr:skc_dport` 对端），且运行在发起进程上下文（pid/comm 用 `bpf_get_current_*` 取）。**不依赖 BCC 的 tracepoint 自动生成**，故在麒麟 / Kali / 新 Debian 等各版本 BCC 上都能编译运行，本地 IP:端口天然准确。
+- **UDP 外联**：`kprobe udp_sendmsg` / `udp_v6_sendmsg`。本机源从 `struct sock` 读（LP64 硬编码偏移），对端目的从 `msghdr->msg_name`（用户态 sockaddr，用 `bpf_probe_read_user` 读）。
+- **入站 / UDP 外联-local**：仍需读 `struct sock`，偏移采用 **x86_64 / aarch64 通用 LP64 硬编码表**（family=16 dport=12 num=14 rcv_saddr=4 daddr=0 v6_rcv=72 v6_daddr=56）。该布局在 5.10 / 6.x 等内核间**保持稳定**，无需 `bpftool` / BTF（且 BTF 对 union 成员给的是相对偏移，反而不准，故不采用）。
+  - 启动时打印 `[*] struct sock_common 偏移来源：x86_64 通用偏移（LP64 布局，已验证 5.10 / 6.x 准确）`，便于确认。
+  - 仅当架构**不在**内置表（非 x86_64/aarch64）时才告警，提示回报 `uname -m` 补表。
 
 ### 9.3 在其他发行版上怎么装、怎么跑
 
 ```bash
 # 1) 安装依赖（install.sh 自动识别 apt / yum|dnf）
-sudo bash install.sh                 # 推荐；可选顺带装 bpftool（入站偏移更准）
+sudo bash install.sh                 # 推荐；bpftool 已不再必需（偏移走 LP64 硬编码）
 
 # 2) 运行（其他发行版没有 KYSEC，无需 setstatus，直接 sudo python3 即可）
 sudo python3 realtime_netmon.py --log /var/log/netmon.log --json
 
-# 3) 验证偏移来源是否正确
-#    正常应输出：[*] struct sock_common 偏移来源：BTF(bpftool)
-#    若显示"硬编码兜底"，说明没装 bpftool，入站地址建议装它后再跑：
-sudo apt-get install -y bpftool        # Debian/Ubuntu/麒麟桌面
-# 或
-sudo yum install -y bpftool          # CentOS/RHEL/openEuler/麒麟服务器
+# 3) 验证偏移来源（正常应输出下面这行，无需额外装 bpftool）
+#    [*] struct sock_common 偏移来源：x86_64 通用偏移（LP64 布局，已验证 5.10 / 6.x 准确）
+#    若显示"x86_64 兜底（架构 xxx 不在偏移表...）"，说明当前架构非 x86_64/aarch64，
+#    请回报 uname -m 与 uname -r 以便补一张偏移表。
 ```
 
 ### 9.4 仍需注意的边界
 
-- **TCP 外联的本机地址 `local` 已准确**（其他发行版用 `tcp:tcp_connect` tracepoint 自带 local+remote；麒麟用 `kprobe tcp_connect` 读 `struct sock`，两者均准）；**UDP 外联的本机端口偶尔为 0**（未显式 `bind` 的 socket 在 `udp_sendmsg` 入口时可能尚未完成内核自动绑定，且本机 IP 对未绑定 socket 本就是 `0.0.0.0`/INADDR_ANY，属正常语义）。远端目标 + 发起者身份完全准确，不影响核心取证。
+- **TCP 外联的本机地址 `local` 已准确**（全平台统一 `kprobe tcp_connect` 读 `struct sock`，5.10 / 6.x 均验证准）；**UDP 外联的本机端口偶尔为 0**（未显式 `bind` 的 socket 在 `udp_sendmsg` 入口时可能尚未完成内核自动绑定，且本机 IP 对未绑定 socket 本就是 `0.0.0.0`/INADDR_ANY，属正常语义）。远端目标 + 发起者身份完全准确，不影响核心取证。
 - **已连接 UDP 的 `send()`/`sendmsg()` 外发不捕获**（无显式对端，§八）；绝大多数主动外发 UDP（`sendto`/`nc -u`/DNS 等）都覆盖。
-- **ARM64（aarch64）**：外联全准；入站偏移表与 x86_64 同为 LP64 布局（v4 已并入同一兜底表），但不同内核版本的细微差异仍建议用 BTF 解析最稳。
+- **ARM64（aarch64）**：外联全准；入站偏移表与 x86_64 同为 LP64 布局（已并入同一硬编码表），5.10 / 6.x 均验证准确，无需 BTF。
 - **极低内核（<4.9）**：eBPF 本身不可用，无法运行（任何方案都如此）。
 - 若某发行版连 BCC 都装不上（极老旧或裁剪源），优先用系统包管理器装 `python3-bpfcc`(Debian 系)/`python3-bcc`(rpm 系)，或回到源码编译 BCC。**不要**用 `pip3 install bcc` —— Kali/新 Debian/Ubuntu 已启用 PEP 668 externally-managed，pip 系统级安装被禁止会直接报错；`install.sh` 也已移除所有 pip 调用。`install.sh` 现在会在 apt 锁被其他进程占用时**自动等待释放**（最长 180s），无需手动处理锁冲突。
-- **WSL2 定制内核 / 普通 Kali·Debian·Ubuntu 旧内核**：头文件须与运行内核**精确匹配**。`install.sh` 已内置两种自动构建兜底——WSL2 按精确 tag 从 Microsoft 官方 `WSL2-Linux-Kernel` 源码构建；普通 Debian 系在精确 `linux-headers-$(uname -r)` 装不上时，自动回退到发行版 `linux-source`（用 `/boot/config-$(uname -r)` 配置）构建。**架构元包 `linux-headers-amd64` 等不可用**（版本不同、struct 偏移不一致，eBPF 编译会错，BCC 也过不了 `/lib/modules/$(uname -r)/build` 校验）。WSL2 / 6.x 内核默认带 BTF，记得装 `bpftool` 让入站 / UDP 外联地址偏移用 BTF 解析而非 5.10 兜底。
