@@ -54,7 +54,7 @@
         │
         ▼
    用户态 Python：open_perf_buffer + perf_buffer_poll 消费
-        │  └─ load_proc(pid) 读 /proc/<pid>/ 回填 loginuid / cmdline / exe
+        │  └─ get_proc(pid) 读 /proc/<pid>/ 回填 loginuid / cmdline / exe
         ▼
    输出：stdout 可读行 / --json 行 / --log 追加 JSON（事后第一手证据）
 ```
@@ -111,22 +111,22 @@ static __always_inline void fill_proc(struct conn_event_t *e) {
     u64 ugid = bpf_get_current_uid_gid();
     e->uid = (u32)ugid;  e->gid = (u32)(ugid >> 32);
     bpf_get_current_comm(&e->comm, sizeof(e->comm)); // 进程名 comm(≤16字节)
-    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
-    struct task_struct *parent = 0;
-    bpf_probe_read_kernel(&parent, sizeof(parent), &task->parent); // 读父进程
-    if (parent) {
-        bpf_probe_read_kernel(&e->ppid,  sizeof(e->ppid),  &parent->pid);
-        bpf_probe_read_kernel(&e->pcomm, sizeof(e->pcomm), parent->comm);
-    }
+    e->cgroup_id = bpf_get_current_cgroup_id();   // 内核态冻结，零成本，容器/租户锚定
+    e->ppid = 0;   // 父进程/祖先链改由用户态 (pid,start_time) 缓存解析（见 §3.5）
 }
 ```
 
-`fill_proc(&e)` 由 `capture_out()`（外联）/ `capture_in()`（入站）统一调用；
-外联 `capture_out()` 再由 `trace_enter_connect` / `trace_enter_sendto` 两个
-**syscall tracepoint** 调起——
-**只要是「主动外联」路径触发的，就一定是在「发起连接的那个进程」的上下文里跑代码**，
-因此读到的 pid/comm **100% 对应发起者**。入站（accept/recv）走的是同一个 `fill_proc()`，
-机制完全一致。
+`fill_proc(&e)` 由 `trace_tcp_connect_kprobe` / `trace_udp_sendmsg` /
+`ret_inet_csk_accept` / `trace_udp_recvmsg` 四个 **kprobe** handler 统一调用——
+**只要是对应路径触发的，就一定是在「发起/接受连接的那个进程」的上下文里跑代码**，
+因此读到的 pid/comm/uid **100% 对应发起者**。入站（accept/recv）走的是同一个
+`fill_proc()`，机制完全一致。
+
+> **为什么父进程不在内核态读 `task->parent`？** 跨 6.x 内核 `task_struct` 的
+> `parent`/`pid`/`comm` 偏移易解析失败（表现为 ppid=0、父进程名乱码），且内核态逐层
+> 展开祖先链维护成本极高。故改为**用户态 `(pid, start_time)` 快照缓存**：
+> `start_time` 取自 `/proc/<pid>/stat` 第 22 字段，唯一标识一个进程实例，PID 被回收
+> 复用时必然不同 → 自动触发重读，**彻底免疫 PID 复用竞态**。详见 §3.5 与《方案优化蓝图》。
 
 ### 3.4 为什么 /var/log/messages 拿不到这些
 
@@ -142,8 +142,9 @@ static __always_inline void fill_proc(struct conn_event_t *e) {
 | 字段 | 来源 | 获取方式 |
 |------|------|----------|
 | **pid、tid、comm（进程名）、uid、gid** | eBPF **内核态**直接读 `current` | `bpf_get_current_*` helper（§3.3 代码）|
-| **ppid、父进程名** | eBPF 内核态读 `task->parent` | `bpf_probe_read_kernel` |
-| **loginuid（真正登录者）、cmdline（完整命令行）、exe（二进制路径）** | 用户态事件回传后读 `/proc/<pid>/` | `load_proc()`（§3.7）|
+| **cgroup_id（容器/租户锚定）** | eBPF **内核态**直接读 `current` | `bpf_get_current_cgroup_id()`（零成本）|
+| **ppid、祖先链、父进程名** | 用户态事件回传后读 `/proc`，以 `(pid, start_time)` 缓存（免疫 PID 复用） | `get_proc()`（§3.7）|
+| **loginuid（真正登录者）、cmdline（完整命令行）、exe（二进制路径）** | 用户态事件回传后读 `/proc/<pid>/` | `get_proc()`（§3.7）|
 
 两个必须理解的细节：
 1. **内核态取值是原子、无竞态的**：不像事后扫 `/proc`，即使进程在事件发生后、
@@ -216,10 +217,10 @@ x86_64 / aarch64 均为 **LP64 布局**，`struct sock_common` 字段偏移在 5
 ### 3.7 用户态回填：/proc 里补全「谁真正发起」
 
 内核态拿到的 `comm` 是短名、没有参数，也没有「真正登录者」。所以事件从 perf 缓冲
-回传到 Python 后，`load_proc(pid)` 去读 `/proc/<pid>/` 补全：
+回传到 Python 后，`get_proc(pid)` 去读 `/proc/<pid>/` 补全：
 
 ```python
-def load_proc(pid):
+def get_proc(pid):
     base = f"/proc/{pid}"
     info["cmdline"]  = open(f"{base}/cmdline","rb").read().replace(b"\x00",b" ").strip()  # 完整命令行
     info["exe"]      = os.readlink(f"{base}/exe")              # 二进制绝对路径
@@ -260,6 +261,19 @@ wall_ns = event["ts_ns"] + (time.time_ns() - time.monotonic_ns())
   「谁连上了我们的脆弱服务」，也能看到「哪个本机服务进程接受了、以什么用户身份」。
 - **UDP 入站**：`kprobe udp_queue_rcv_skb`，从 skb 用同样的 `read_sock()` 镜像读
   本机接收上下文（对端 IP 可再结合 conntrack / `ss` 交叉）。
+
+### 3.11 溯源增强（丰富度 / 防篡改 / 完整性 / collector 分析）
+
+在《方案优化蓝图》烤问后落地的 P0/P1 改进，让工具从"记录仪"升级为"检测器 + 溯源报告生成器"：
+
+- **容器 / 租户锚定**：内核态 `bpf_get_current_cgroup_id()` 冻结 `cgroup_id`，用户态从 `/proc/<pid>/cgroup` 解析 `container_id`（K8s 容器 / pod）。裸金属无容器时该字段为空，不污染数据。
+- **双时钟**：每条事件带 `mono_ns`（内核 `CLOCK_MONOTONIC`，免疫 `date -s` / NTP step）+ `wall_ns`（epoch，供与外部日志对齐）。collector 接收时间戳在远端补。
+- **日志防注入 + 完整性**：`comm/cmdline/exe/parent_*` 等不可信字段先剥离控制字符（防 `\n` 伪造"新记录"），再规范化 JSON 序列化；可选 HMAC 逐行签名（`--hmac-key-file`，密钥应只在可信 collector）。
+- **远程双写 + 心跳**：`--collector HOST:PORT --collector-ca` 经独立线程 TLS 双写；有界队列满切 `DEGRADED` 概要模式（缺口显式）；周期心跳带序号，collector 超时即告警"探针静默"。
+- **健壮性**：perf buffer 放大 `page_cnt` + `lost_cb` 报 `EVIDENCE_GAP`；首事件 `family` 偏移自检 LOUD 告警；`KERNEL_OFFSET_DB` 错偏移直接退出；`b.cleanup()` 优雅卸载；`/proc` 读取全 try/except。
+- **collector 端分析（`postmortem_forensics.py`）**：完整性校验（HMAC 验签 / 双时钟篡改检测 / HEARTBEAT 静默缺口 / 丢事件计数）、IOC 检测（dst_ip / exe sha256 命中已知 C2 / 恶意样本）、**叙事时间线**（按"祖先链根 + 对端 IP + 小时窗"聚合，串出攻击链）。实时机零检测逻辑、零暴露。
+
+> 关键约束：麒麟 V10 桌面版内核为 **4.19**，BPF ring buffer（5.8+）不可用，故性能优化只走"放大 perf buffer + lost-callback + 内核采样节流"，不引入 ring buffer。
 
 ---
 
@@ -445,9 +459,87 @@ sudo python3 realtime_netmon.py --outbound-only     # 只看主动外联
 
 > 解读：来自 `203.0.113.7:4444` 的客户端连入了本机 `sshd`（监听 22），由 `root` 身份的 `sshd` 进程接受——这正是「被动接受」的取证视角，与外联互补。
 
+### 5.x 取证场景速查（照这张表选命令）
+
+本工具所有「联网 / 防篡改增强」能力都是**可选参数**，不传就不触发。按设备状态与威胁等级选对应命令即可，无需记忆全部参数。
+
+| 场景 | 设备状态 | 关键需求 | 实时命令要点 | 防篡改手段 |
+|------|----------|----------|--------------|------------|
+| **A. 最小离线取证** | 已断网/隔离，机器未关机 | 本机直接取证、零网络依赖 | 只传 `--log`（+可选 `--resolve-cgroup`） | 独立证据介质 / `chattr +a` |
+| **B. 常规联网取证** | 设备仍在线、需可信证据+实时检测 | 远程副本防篡改、实时 IOC 告警、叙事时间线 | `--log` + `--collector HOST:PORT --collector-ca` | collector 端签名+存证（**被取证机零密钥**） |
+| **C. 高安全对抗** | root 攻击者可能仍在控制活机 | 防日志被改/删、探针被卸、时间线被伪造 | 常规联网 + 心跳静默检测 + 偏移自检 + 容器上下文 | collector 远程副本 + HMAC 验签 + monotonic 时钟 |
+
+> 三者的「内核态 `cgroup_id` / PID 复用免疫 / 双时钟 / 结构化 JSON / 丢事件 `EVIDENCE_GAP`」均**免费常驻**，与是否联网无关。下面三段的实时命令可直接复制；事后命令见各自小节。
+
+#### A. 最小离线取证（断网、机器未关机）
+
+最常用、最省事：不连任何远程 collector、不对本地日志签名，除「远程副本 + 实时告警」外，所有增强照常生效。
+
+```bash
+# 1) 本机取证，事件以 JSON 行追加写入本地日志（事后第一手证据）
+sudo python3 realtime_netmon.py --log /var/log/netmon.log
+
+# 2) 需要容器/租户归属时加 --resolve-cgroup
+#    （事件里始终已带 cgroup_id，这条只是顺便解析出人类可读的容器 id/pod）
+sudo python3 realtime_netmon.py --log /var/log/netmon.log --resolve-cgroup
+
+# 3) 防篡改（离线版"远程双写"的等价替代）：写到你物理控制、root 碰不到的独立介质，
+#    或锁定为只追加。注意：离线不要开 --hmac-key-file——密钥落被取证机上 root 能重签，骗不过真正篡改。
+sudo chattr +a /var/log/netmon.log
+#   （更稳妥）日志直接写到独立证据盘，例如挂载后的 /mnt/evidence/netmon.log
+```
+
+事后分析（与联网无关，纯本地即可）：
+
+```bash
+sudo python3 postmortem_forensics.py --all \
+     --netmon-log /var/log/netmon.log \
+     --ioc-ip-file /path/to/ioc_ips.txt \
+     --ioc-sha-file /path/to/ioc_sha256.txt \
+     --report /tmp/forensics.json
+# 说明：IOC 文件是本地文本，无需联网；未对本地日志签名则不要传 --hmac-key-file
+```
+
+> 离线最小化时，你拿不到「远程防篡改副本」和「探针静默检测」（二者都依赖 collector）。
+> 若设备仍处于攻击者控制下，本地日志可被 root 改/删——这是离线取证的固有局限，
+> 用独立介质 + `chattr +a` 把风险降到最低即可。
+
+#### B. 常规联网取证（设备在线、需要可信证据 + 实时检测）
+
+把实时事件的**远程副本**推到可信 collector（collector 端签名+存证，被取证机**零密钥**），并启用实时 IOC 告警与叙事时间线。
+
+```bash
+# 实时：本地落盘 + TLS 双写到 collector（带心跳，collector 超时即告警"探针静默"）
+sudo python3 realtime_netmon.py --log /var/log/netmon.log \
+     --collector 10.0.0.10:8443 --collector-ca /etc/netmon/ca.pem \
+     --resolve-cgroup
+
+# 事后：用 collector 持有的密钥验签 + IOC 命中 + 时间线报告
+sudo python3 postmortem_forensics.py --all \
+     --netmon-log /var/log/netmon.log \
+     --hmac-key-file /etc/netmon/collector.key \
+     --ioc-ip-file ioc_ips.txt --ioc-sha-file ioc_sha256.txt \
+     --report /tmp/forensics.json
+```
+
+> collector 常驻进程需自行部署（负责收双写、落盘 envelope、跑 IOC 实时告警推 IM/ES），
+> 其检测/校验逻辑已内置于 `postmortem_forensics.py`，可复用；设计详见 §3.11。
+
+#### C. 高安全对抗（root 攻击者可能仍在控制活机）
+
+在 B 的基础上核对以下保护**全部生效**（代码已内置，这里只是检查清单）：
+
+- 远程双写 + collector 端签名（被取证机零密钥）→ 日志改不了、删不了
+- 周期心跳 + collector 超时告警 → 探针被 `BPF_PROG_DETACH` 卸载也能发现
+- 双时钟（`mono_ns` + `wall_ns`）+ collector 接收时间戳 → 攻击者 `date -s` 伪造时间线会被标红
+- 首事件偏移自检 LOUD fail + `KERNEL_OFFSET_DB` 错偏移直接退出 → 新内核 silent 采垃圾会拒绝运行
+- `--resolve-cgroup` → 云原生环境锚定到具体 pod / 容器
+
 ---
 
 ## 六、事后取证（postmortem_forensics.py）
+
+> 事后命令在「最小离线 / 常规联网」两种场景下基本一致（区别仅在于是否传 `--hmac-key-file` 验签）。先按设备状态选实时命令，见 **§5.x 取证场景速查**。
 
 攻击可能已经结束，此时再挂 eBPF 只能看「之后」的连接。做法是：把实时工具的持久日志当作第一手证据，再尽量从系统残留中还原。
 
@@ -462,6 +554,8 @@ sudo python3 postmortem_forensics.py --netmon-log /var/log/netmon.log --audit --
 sudo python3 postmortem_forensics.py --all --netmon-log /var/log/netmon.log \
      --window 2026-07-18T12:00:00 --report /tmp/forensics.json
 ```
+
+> 增强：现支持 `--hmac-key-file`（验签）、`--ioc-ip-file` / `--ioc-sha-file`（C2 / 恶意样本命中），并自动输出**叙事时间线**与**完整性结论**（HMAC / 双时钟篡改 / 探针静默缺口 / 丢事件）。详见 §3.11。
 
 ### 取证来源
 
@@ -479,7 +573,7 @@ sudo python3 postmortem_forensics.py --all --netmon-log /var/log/netmon.log \
 ## 七、部署与防篡改建议
 
 1. **尽早部署、常驻**：在可疑主机上第一时间以守护模式运行 `realtime_netmon.py --log`，让日志持续累积，事后才能拿到完整证据。
-2. **日志防篡改**：`chattr +a /var/log/netmon.log`（只追加）；条件允许时同步到远程日志服务器。
+2. **日志防篡改**：离线场景用 `chattr +a /var/log/netmon.log`（只追加）或写到独立证据介质（见 §5.x A）；设备在线、需抗 root 篡改时，改用 `--collector HOST:PORT --collector-ca` 实时双写到可信 collector（collector 端签名+存证，被取证机零密钥，见 §5.x B/C）。
 3. **隐蔽性**：eBPF 程序对应用透明，难以被普通恶意程序感知；但 rootkit 类高级威胁可能卸载或篡改 eBPF，因此**多源交叉验证**（auditd + shell 历史）非常重要。
 4. **性能**：eBPF 在 socket 层采样，开销极低；只在发生连接时触发，不影响无网络行为的进程。
 
@@ -495,7 +589,7 @@ sudo python3 postmortem_forensics.py --all --netmon-log /var/log/netmon.log \
 - **IPv4 / IPv6 均支持**：外联/UDP 从 `struct sock` 读（LP64 硬编码偏移）；入站地址同样经该偏移读取。
 - **入站地址偏移依赖内核 `struct sock` 布局**：采用 x86_64/aarch64 通用 LP64 硬编码表（5.10 / 6.x 验证准确，无需 bpftool/BTF）。
 - eBPF 程序需 root 加载；普通用户无法挂载 tracepoint/kprobe。
-- 进程可能在校验前退出，导致 `/proc/<pid>` 读不到详细命令行——已在事件发生时于内核侧抓取 `ppid/pcomm` 缓解，且 `cmdline` 缺失时仍有 `comm/exe/loginuid` 可用。
+- 进程可能在事件与回查间退出，导致 `/proc/<pid>` 读不到详细上下文——已用 `(pid, start_time)` 快照缓存免疫 PID 复用竞态，祖先链中"进程已不在"的跳会标注 `confidence=low`；`cmdline` 缺失时仍有 `comm/exe/loginuid/cgroup_id` 可用。
 - **时间戳已修正（v3）**：eBPF 的 `bpf_ktime_get_ns()` 返回的是**单调时钟（开机至今）**，不是 epoch，早期版本直接当 epoch 解析会显示成 `1970-01-01`。v3 改为在用户态按「`wall_ns = mono_ns + (time.time_ns() - time.monotonic_ns())`」换算成墙上时钟，且每次事件重新采样偏移以抗 NTP 跳变；`time` 与 `ts_ns` 字段均为正确的 epoch 时间。
 
 ---
